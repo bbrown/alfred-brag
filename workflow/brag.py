@@ -20,10 +20,10 @@ from urllib.parse import quote
 ENTRY = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \[([A-Za-z0-9-]+)\] (\S.*)$")
 IMPACT = re.compile(r"(?:^|\s)=>(?:\s|$)")
 MARKER = re.compile(r"(?<![^\s(])([+#@])([^\W\d_][\w-]*)")
-LINK = re.compile(r"https?://\S*[^\s.,;:!?)\]]")
+LINK = re.compile(r"https?://(?:\([^\s()]*\)|[^\s()])*(?:\([^\s()]*\)|[^\s.,;:!?()\]])")
 TRAILING_MARKERS = re.compile(r"(?:(?:^|\s+)[+#][^\W\d_][\w-]*)+$")
 # Looser than ENTRY on purpose: catches hand-typed lines that were probably meant as entries.
-NEAR_ENTRY = re.compile(r"^\s*[-*+•]\s*\d{4}-\d{1,2}-\d{1,2}(?!\d)")
+NEAR_ENTRY = re.compile(r"^\s*[-*+•]\s*(?:\d{4}-\d{1,2}-\d{1,2}(?!\d)|\d{1,4}/[\d/]+\s*\[)")
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
@@ -260,9 +260,9 @@ class Store:
             fcntl.flock(file, fcntl.LOCK_EX)
             yield  # closing the file releases the lock
 
-    def record(self, action, title, line):
+    def record(self, action, title, line, **extra):
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        record = {"time": now, "action": action, "note": title, "line": line}
+        record = {"time": now, "action": action, "note": title, "line": line, **extra}
         append_line(self.journal, json.dumps(record, ensure_ascii=False))
 
     def records(self):
@@ -287,19 +287,27 @@ class Store:
     def lines(self, title):
         return [line.rstrip("\r") for line in self.content(title).split("\n")]
 
+    def year_notes(self):
+        """Yield the title and year of every year's note."""
+        # macOS ignores case and how accents are stored in file names, so this does too.
+        name = unicodedata.normalize("NFC", self.name)
+        pattern = re.compile(rf"({re.escape(name)} ([0-9]{{4}}))\.{re.escape(self.ext)}", re.IGNORECASE)
+        for file in sorted(os.listdir(self.notes_dir)):
+            match = pattern.fullmatch(unicodedata.normalize("NFC", file))
+            if match:
+                yield match[1], int(match[2])
+
     def read_period(self, start, end):
         """Return (entries, unreadable) from every year's note, for the period.
 
         Unreadable lines may have no usable date, so those go by their note's year.
         """
-        pattern = re.compile(rf"({re.escape(self.name)} ([0-9]{{4}}))\.{re.escape(self.ext)}")
         entries, unreadable = [], []
-        for match in filter(None, map(pattern.fullmatch, sorted(os.listdir(self.notes_dir)))):
-            title, year = match.groups()
+        for title, year in self.year_notes():
             found, typos = read_note(self.content(title))
             entries += [{**entry, "note": title} for entry in found
                         if start.isoformat() <= entry["date"] <= end.isoformat()]
-            if start.year <= int(year) <= end.year:
+            if start.year <= year <= end.year:
                 unreadable += [(title, number, line) for number, line in typos]
         return sorted(entries, key=lambda entry: entry["date"]), unreadable
 
@@ -327,18 +335,17 @@ class Store:
 
     def missing(self):
         """Return the latest record of each entry from the last 24 hours that restore would add again."""
-        copies, latest = {}, {}
+        latest = {}
         for record in self.records():
             key = record["note"], record["line"]
-            if record["action"] == "undo":
-                copies[key] = copies.get(key, 0) - 1
-            else:
-                copies[key] = copies.get(key, 0) + 1 if record["action"] == "save" else 1
+            if record["action"] != "undo":
                 latest[key] = record
+            elif not record.get("left"):  # other copies are still worth restoring
+                latest.pop(key, None)
         saved_lines = {line for _, line in latest}
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         return [record for key, record in latest.items()
-                if copies[key] > 0 and datetime.fromisoformat(record["time"]) >= since
+                if datetime.fromisoformat(record["time"]) >= since
                 and self.is_missing(*key, saved_lines)]
 
     def _add(self, action, title, line):
@@ -383,8 +390,10 @@ class Store:
             with open(self.path(title), "r+b") as file:
                 lines = file.read().split(b"\n")
                 target = line.encode("utf-8")
-                index = max(i for i, found in enumerate(lines) if found.rstrip(b"\r") == target)
-                self.record("undo", title, line)
+                copies = [i for i, found in enumerate(lines) if found.rstrip(b"\r") == target]
+                index = copies[-1]
+                # Counted in the note, because the journal also has saves that failed.
+                self.record("undo", title, line, left=len(copies) - 1)
                 file.seek(sum(len(before) + 1 for before in lines[:index]))
                 file.write(b"\n".join(lines[index + 1:]))
                 file.truncate()
@@ -417,7 +426,10 @@ def open_store():
     data_dir = setting("alfred_workflow_data")
     if not data_dir:
         raise BragError("alfred_workflow_data isn't set")
-    return Store(notes_dir, data_dir, setting("note_ext", "md").lstrip("."), setting("note_name", "Brag"))
+    name = setting("note_name", "Brag")
+    if "/" in name:
+        raise BragError(f"The note name can't contain a slash: {name}")
+    return Store(notes_dir, data_dir, setting("note_ext", "md").lstrip("."), name)
 
 
 def message_row(title, subtitle=""):
@@ -552,21 +564,35 @@ def act_on_period(store, action, arg):
     return f"Exported {count_entries(entries)} to {name}"
 
 
+def change_note(action, line):
+    """Save, restore or undo a line. If that fails, put it on the clipboard so it isn't lost."""
+    try:
+        store = open_store()
+        change = {"save": store.save, "restore": store.restore, "undo": store.undo}[action]
+        print(change(line), flush=True)
+    except Exception as error:
+        try:
+            copy(line)
+            rescue = "The entry is on the clipboard."
+        except Exception:
+            rescue = f"The entry couldn't be copied to the clipboard:\n{line}"
+        raise BragError(f"{error}\n\n{rescue}") from error
+
+
 def act(arg):
     action = setting("action")
-    store = open_store()
-    if action == "save":
-        print(store.save(arg), flush=True)
-        if setting("open") == "1":
-            open_note(store, store.title(arg[2:6]))
-    elif action == "restore":
-        print(store.restore(arg))
-    elif action == "undo":
-        print(store.undo(arg))
+    if action in ("save", "restore", "undo"):
+        change_note(action, arg)
+        if action == "save" and setting("open") == "1":
+            store = open_store()
+            try:
+                open_note(store, store.title(arg[2:6]))
+            except Exception as error:
+                raise BragError(f"The entry was saved. {error}") from error
     elif action == "open":
-        open_note(store, arg)
+        open_note(open_store(), arg)
     elif action in ("summary", "csv", "json"):
-        print(act_on_period(store, action, arg))
+        print(act_on_period(open_store(), action, arg))
     else:
         raise BragError(f"Unknown action: {action}")
 
@@ -577,16 +603,9 @@ def copy(text):
                    env={**os.environ, "LC_ALL": "en_US.UTF-8"})
 
 
-def report_failure(error, arg):
+def report_failure(error):
     """Show an alert, not a notification: Focus modes hide those."""
-    reason = str(error)
-    if setting("action") in ("save", "restore", "undo"):
-        try:
-            copy(arg)
-            reason += "\n\nThe entry is on the clipboard."
-        except Exception:
-            reason += f"\n\nThe entry couldn't be copied to the clipboard:\n{arg}"
-    subprocess.run(["osascript", "-e", ALERT, "Brag ran into a problem", reason],
+    subprocess.run(["osascript", "-e", ALERT, "Brag ran into a problem", str(error)],
                    stdout=subprocess.DEVNULL)
 
 
@@ -601,7 +620,7 @@ def main():
         try:
             act(arg)
         except Exception as error:
-            report_failure(error, arg)
+            report_failure(error)
             return 1
     else:
         return "usage: brag.py filter|stats|act [text]"

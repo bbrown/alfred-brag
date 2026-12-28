@@ -91,7 +91,7 @@ Use the same patterns for the preview and for reading notes:
 ENTRY  = r"^- (\d{4}-\d{2}-\d{2}) \[([A-Za-z0-9-]+)\] (\S.*)$"  # strip the line ending first
 IMPACT = r"(?:^|\s)=>(?:\s|$)"                                   # split the text at the first match
 MARKER = r"(?<![^\s(])([+#@])([^\W\d_][\w-]*)"
-LINK   = r"https?://\S*[^\s.,;:!?)\]]"
+LINK   = r"https?://(?:\([^\s()]*\)|[^\s()])*(?:\([^\s()]*\)|[^\s.,;:!?()\]])"
 ```
 
 Reading an entry gives these fields:
@@ -104,7 +104,7 @@ Reading an entry gives these fields:
 | `links` | Web addresses in the entry |
 | `raw` | The whole line |
 
-I'll write other things in the note too, so skip lines that aren't entries. A line that starts with a bullet and a date but doesn't match `ENTRY`, or has an impossible date, is probably a typo. List it in `bragstats` so it isn't lost.
+I'll write other things in the note too, so skip lines that aren't entries. A line that starts with a bullet and a date but doesn't match `ENTRY`, or has an impossible date, is probably a typo. So is a bullet with a slash date and a category, such as `- 12/20 [delivery]`. List it in `bragstats` so it isn't lost.
 
 ## In Alfred
 
@@ -174,7 +174,7 @@ Two Script Filters, `brag` and `bragstats`, feed one Run Script, which feeds one
 Save in this order:
 
 1. Take a lock (`fcntl.flock`) on a file in the folder named by `alfred_workflow_data`.
-2. Add a record to `journal.jsonl` in that folder: time, action (`save`, `restore` or `undo`), note and line. Do this before touching the note.
+2. Add a record to `journal.jsonl` in that folder: time, action (`save`, `restore` or `undo`), note and line. An undo also records how many copies of the line are left. Do this before touching the note.
 3. Create the note from the template if it doesn't exist.
 4. Append the line and a newline in a single write. If the note doesn't end with a newline, start that write with one.
 5. Read the note back and check that the entry is its last line.
@@ -267,7 +267,7 @@ README.md
 - **Three separate parts in `brag.py`:** parsing and reading (pure functions that take today's date as an argument), storage, and Alfred output.
 - **Fast.** `filter` runs on every keystroke. Aim for under 100 ms on this Mac, and measure it.
 - **Testable from the terminal.** The commands behave the same there as in Alfred. `BRAG_TODAY=2027-01-02` overrides today's date.
-- **Bundle ID:** `local.brag`. Alfred only sets `alfred_workflow_data` when there is one, and doesn't create the folder. Keep the ID the same, so importing a new build updates the workflow.
+- **Bundle ID:** `net.billbrown.brag`. Alfred only sets `alfred_workflow_data` when there is one, and doesn't create the folder. Keep the ID the same, so importing a new build updates the workflow.
 - **No network access.** Entries can describe confidential work.
 
 ## Milestones

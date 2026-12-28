@@ -90,6 +90,9 @@ class Reading(unittest.TestCase):
             ("wrote it up: https://example.com/doc#impact #writing",
              dict(text="wrote it up: https://example.com/doc#impact", tags=["writing"],
                   links=["https://example.com/doc#impact"])),
+            ("read https://example.com/Go_(game) (and https://example.com/a).",
+             dict(text="read https://example.com/Go_(game) (and https://example.com/a).",
+                  links=["https://example.com/Go_(game)", "https://example.com/a"])),
             ("mentored @dana's team", dict(text="mentored @dana's team", people=["dana"])),
             ("cut costs +40%, closed #1234 for sam@example.com",
              dict(text="cut costs +40%, closed #1234 for sam@example.com")),
@@ -108,8 +111,9 @@ class Reading(unittest.TestCase):
         good = "- 2026-12-01 [delivery] shipped"
         bad = ["- 2026-02-30 [delivery] impossible date", "* 2026-12-20 [delivery] star bullet",
                "- 2026-12-20 +checkout forgot the category", "-2026-12-20 [delivery] no space",
-               "- 2026-12-2 [delivery] short day"]
-        other = ["# Brag 2026", "", "- a plain bullet", "2026-12-20 a date", "`- YYYY-MM-DD [category] x`"]
+               "- 2026-12-2 [delivery] short day",
+               "- 12/20 [delivery] slashes", "- 2026/12/20 [delivery] slashes"]
+        other = ["# Brag 2026", "", "- a plain bullet", "- 9/10 customers renewed", "2026-12-20 a date", "`- YYYY-MM-DD [category] x`"]
         entries, unreadable = brag.read_note("\r\n".join([*other, good, *bad]) + "\r\n")
         self.assertEqual([entry["raw"] for entry in entries], [good])
         self.assertEqual(unreadable, list(enumerate(bad, len(other) + 2)))
@@ -315,6 +319,30 @@ class Storage(unittest.TestCase):
         self.store.undo(A)
         self.assertEqual(self.missing(), [])
 
+    def test_undo_after_a_failed_save_and_a_retry(self):
+        self.write("x\n")
+        self.note.chmod(0o444)
+        with self.assertRaises(PermissionError):
+            self.store.save(A)
+        self.note.chmod(0o644)
+        self.store.save(A)
+        self.store.undo(A)
+        self.assertEqual(self.missing(), [])
+
+    def test_undoing_one_copy_keeps_the_other_restorable(self):
+        self.store.save(A)
+        self.store.save(A)
+        self.store.undo(A)
+        self.write("")
+        self.assertEqual(self.missing(), [A])
+
+    def test_period_finds_notes_as_macos_does(self):
+        store = brag.Store(self.folder / "other", self.folder / "data", name="Caf\u00e9")
+        store.notes_dir.mkdir()
+        (store.notes_dir / "cafe\u0301 2026.MD").write_text(A + "\n", encoding="utf-8")
+        entries, _ = store.read_period(date(2026, 1, 1), TODAY)
+        self.assertEqual([entry["raw"] for entry in entries], [A])
+
     def test_edited_entry(self):
         self.store.save(A)
         self.write(self.content().replace(A, A + " => faster +checkout"))
@@ -417,6 +445,7 @@ class Alfred(unittest.TestCase):
         for typed, env, message in [("2027-03-01: a", {}, "future"), ("+a", {}, "what you did"),
                                     ("a", {"notes_dir": "/nowhere"}, "doesn't exist: /nowhere"),
                                     ("", {"notes_dir": ""}, "Choose your notes folder"),
+                                    ("a", {"note_name": "Work/Brag"}, "can't contain a slash"),
                                     ("a", {"categories": "r&d"}, "r&d")]:
             with self.subTest(typed, **env):
                 [row] = self.rows(typed, **env)
@@ -527,6 +556,14 @@ class Alfred(unittest.TestCase):
         self.assertEqual(self.called("pbcopy"), line)
         self.assertIn("Permission denied", self.called("osascript"))
         self.assertIn("on the clipboard", self.called("osascript"))
+
+    def test_failure_to_open_says_the_entry_was_saved(self):
+        self.note.touch()
+        (self.folder / "bin" / "open").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        self.run_brag("act", self.LINE, action="save", open="1")
+        self.assertEqual(self.note.read_text(encoding="utf-8"), self.LINE + "\n")
+        self.assertEqual(self.called("osascript"), "The entry was saved. Couldn't open Brag 2026 in nvALT")
+        self.assertIsNone(self.called("pbcopy"))
 
 
 if __name__ == "__main__":
